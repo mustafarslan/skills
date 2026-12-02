@@ -182,6 +182,34 @@ def ancestors(table, pid):
     return out
 
 
+def is_tool(cmd):
+    """A Bash, Monitor or PowerShell tool's own wrapper process."""
+    return WRAPPER_MARK in cmd or PWSH_MARK in cmd
+
+
+def job_pids(table, pid, me=None):
+    """Every process this session's tools started that still runs: each tool wrapper under the session and
+    everything under it, parents before children (so a loop is ended before it can start its next step).
+    The session's other children (MCP servers, its shell) are not jobs; park's own command never is."""
+    mine = ancestors(table, os.getpid() if me is None else me)
+    kids = {}
+    for p, (pp, _) in table.items():
+        kids.setdefault(pp, []).append(p)
+    roots = {p for p in descendants(table, pid) if is_tool(table[p][1]) and p not in mine}
+    # Only the topmost wrapper of each tool (on Windows Git's bash.exe starts a second bash, wrapper line and all).
+    queue = sorted(p for p in roots if not ancestors(table, table[p][0]) & roots)
+    out, seen, i = [], set(), 0
+    while i < len(queue):
+        p = queue[i]
+        i += 1
+        if p in seen or p in mine:
+            continue
+        seen.add(p)
+        out.append(p)
+        queue += kids.get(p, [])
+    return out
+
+
 def tool_commands(table, pid, me=None):
     """The commands this session's Bash/Monitor tools are running right now, as typed.
     Returns [{kind: monitor|shell|long|oneoff|partial, command}] (see classify; partial: the start of a

@@ -188,6 +188,114 @@ def _descendants(procs, pid):
     return out
 
 
+def msys_ps(cmds=()):
+    """Git for Windows' own ps.exe: the one of the bash.exe a tool wrapper runs (`<git>\\bin\\bash.exe` or
+    `<git>\\usr\\bin\\bash.exe`), else the one of the git on PATH (`<git>\\cmd`, `<git>\\mingw64\\bin`, …) or of
+    the usual install. None when there is none."""
+    import inventory
+    exes = []
+    for c in cmds:
+        argv = inventory.win_argv(c) if c else []
+        if argv and argv[0].lower().endswith("bash.exe"):
+            exes.append(Path(argv[0]))
+    for name in ("git", "bash"):
+        found = shutil.which(name)
+        if found:
+            exes.append(Path(found).resolve())
+    exes.append(Path(os.environ.get("ProgramFiles") or r"C:\Program Files") / "Git" / "bin" / "bash.exe")
+    for exe in exes:
+        for root in list(exe.parents)[:3]:                        # the exe's folder and up to two above it
+            for cand in (root / "ps.exe", root / "usr" / "bin" / "ps.exe"):
+                if cand.is_file() and (cand.parent / "msys-2.0.dll").is_file():
+                    return str(cand)
+    return None
+
+
+def parse_msys_ps(text):
+    """`ps -el` (Git Bash) -> {msys pid: (msys ppid, windows pid)}. A row may start with a status letter."""
+    import re
+    rows = {}
+    for line in (text or "").splitlines():
+        m = re.match(r"^\s*[A-Z]?\s*(\d+)\s+(\d+)\s+\d+\s+(\d+)\s", line)
+        if m:
+            rows[int(m.group(1))] = (int(m.group(2)), int(m.group(3)))
+    return rows
+
+
+def msys_children(ps=None):
+    """{windows pid: [windows pids of its Git Bash children]}. Git Bash keeps each process's parent across its
+    fork and exec, where Windows loses it: a test script's Windows parent is a fork that has already exited, and
+    an orphaned job is out of the session's Windows tree. Empty when Git Bash's ps can't be run."""
+    if not ps:
+        return {}
+    try:
+        p = subprocess.run([ps, "-el"], capture_output=True, text=True, encoding="utf-8", errors="replace",
+                           timeout=30, creationflags=CREATE_NO_WINDOW)
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    rows = parse_msys_ps(p.stdout)
+    out = {}
+    for ppid, winpid in rows.values():
+        if ppid in rows:
+            out.setdefault(rows[ppid][1], []).append(winpid)
+    return out
+
+
+# Lists each Git Bash process that carries a Claude session id, as "<windows pid> <session id> <claude's pid>".
+# Every shell a session's tools start has both (CLAUDE_PID: the claude process the session runs in), and so does
+# everything those start, whatever has become of their parents. Builtins only: a fork per process takes seconds.
+SESSION_SCAN = r'''for d in /proc/[0-9]*; do
+  [ -r "$d/environ" ] || continue
+  s= c=
+  while IFS= read -r -d '' kv; do
+    case $kv in CLAUDE_CODE_SESSION_ID=*) s=${kv#*=};; CLAUDE_PID=*) c=${kv#*=};; esac
+  done < "$d/environ" 2>/dev/null
+  [ -n "$s" ] && read -r w < "$d/winpid" 2>/dev/null && echo "$w $s ${c:-0}"
+done'''
+
+
+def session_procs(ps=None):
+    """[(windows pid, session id, claude's windows pid or 0)] for each Git Bash process started under a Claude
+    session. The scan runs without a session id of its own, so it never lists itself. Empty without Git Bash."""
+    bash = Path(ps).parent / "bash.exe" if ps else None
+    if not bash or not bash.is_file():
+        return []
+    env = {k: v for k, v in os.environ.items() if k.upper() != "CLAUDE_CODE_SESSION_ID"}
+    try:
+        p = subprocess.run([str(bash), "--noprofile", "--norc", "-c", SESSION_SCAN], capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=60, env=env, creationflags=CREATE_NO_WINDOW)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    out = []
+    for line in p.stdout.splitlines():
+        parts = line.split()
+        if len(parts) == 3 and parts[0].isdigit() and parts[2].isdigit():
+            out.append((int(parts[0]), parts[1], int(parts[2])))
+    return out
+
+
+def tree(roots, procs, msys=None, stop=()):
+    """The roots and everything they started, parents before children, following both Windows' parent pids (a
+    parent started after its child is someone else's) and Git Bash's own. A pid in `stop` is neither listed nor
+    gone through."""
+    msys, stop = msys or {}, set(stop)
+    kids = {}
+    for p, info in procs.items():
+        parent = procs.get(info["ppid"])
+        if parent and parent["created"] <= info["created"]:
+            kids.setdefault(info["ppid"], []).append(p)
+    out, seen, queue, i = [], set(), list(roots), 0
+    while i < len(queue):
+        p = queue[i]
+        i += 1
+        if p in seen or p not in procs or p in stop:
+            continue
+        seen.add(p)
+        out.append(p)
+        queue += kids.get(p, []) + msys.get(p, [])
+    return out
+
+
 def closable(host, procs):
     """The pids to end (deepest first) to close this tab, or None when the tab holds something still running.
     Like Terminal.app quitting without a prompt: only shells sitting at a prompt (no child of their own) and

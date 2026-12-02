@@ -13,7 +13,9 @@ Be friendly, positive, concise and brief, with no chitchat.
 **What "as they were" means**, said once when it matters: each conversation comes back whole (same
 session, same history, same folder). Work running *inside* a session (watchers, background shells,
 subagents, crons) ends when it stops; park writes it down and starts it again on resume, from the
-beginning. A turn mid-way, a long build or a test run is cut off. pr-pulse's background service and
+beginning. A turn mid-way, a long build or a test run is cut off: once a session is stopped, park ends
+everything its tools were still running too (on Windows a Git Bash job, and whatever it starts, such as a
+game editor a test run opens, would otherwise outlive its session). pr-pulse's background service and
 other launchd agents keep running.
 
 **On Windows** (Windows Terminal, Git Bash for the Bash tool): "quit Terminal" below means closing the parked
@@ -51,6 +53,9 @@ the PowerShell tool runs can't be read from outside, so they are listed as not r
    - **Cancel** → `P cancel --park <id>`.
    With `--only`/`--exclude` the question says instead: "Park these N sessions? pr-pulse and your
    other windows stay as they are."
+   Say in one line under the question that what the parked sessions' tools still run is ended with them
+   (test runs, loops, and what they opened), and on Windows, for a full park, also jobs left behind by
+   sessions that already ended (`P config stop_jobs false` keeps them all running).
    `--dry-run` stops before this question: show the summary and run `P cancel --park <id>`.
 5. **Stop this session's own background work.** The snapshot already recorded it for resume. Stop
    each of this session's Monitors, background Bash tasks and subagents with TaskStop.
@@ -84,7 +89,8 @@ the PowerShell tool runs can't be read from outside, so they are listed as not r
 
 - `P list`: parks kept (30 days by default). `P show --park <id>`: everything stored about one park.
 - `P config`: settings; `P config retention_days 14`, `P config quit_terminal claude` (close only
-  Claude's windows) or `none`, `P config busy_wait_s 30`.
+  Claude's windows) or `none`, `P config busy_wait_s 30`, `P config stop_jobs false` (leave what a
+  parked session's tools still run going).
 
 ## Rules
 
@@ -92,8 +98,10 @@ the PowerShell tool runs can't be read from outside, so they are listed as not r
   to a patch (binary changes included); untracked files are listed, not copied, and each resumed
   session is told about them.
 - A park with a session never resumed is never cleaned up, however old: its patch may be the only copy.
-- The coordinator only signals a pid that `claude agents` still reports for that session; anything
-  else is left alone and reported as not stopped. If any session was not stopped, Terminal is not
+- The coordinator only signals a session pid that `claude agents` still reports for that session; anything
+  else is left alone and reported as not stopped. A session's jobs are ended only once it is stopped, and
+  only those it started (found under it, or on Windows by the session id and claude pid each Git Bash
+  process carries, with that claude process gone); a session still running keeps its jobs. If any session was not stopped, Terminal is not
   quit (only the stopped sessions' windows close), so nothing still running is cut off.
 - Never park without the one confirmation in /park step 4 (a full park quits Terminal).
 - Never resume a session that is already running, and never pass flags to `claude --resume` beyond
