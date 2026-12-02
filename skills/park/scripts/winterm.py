@@ -274,10 +274,11 @@ def session_procs(ps=None):
     return out
 
 
-def tree(roots, procs, msys=None):
+def tree(roots, procs, msys=None, stop=()):
     """The roots and everything they started, parents before children, following both Windows' parent pids (a
-    parent started after its child is someone else's) and Git Bash's own."""
-    msys = msys or {}
+    parent started after its child is someone else's) and Git Bash's own. A pid in `stop` is neither listed nor
+    gone through."""
+    msys, stop = msys or {}, set(stop)
     kids = {}
     for p, info in procs.items():
         parent = procs.get(info["ppid"])
@@ -287,7 +288,7 @@ def tree(roots, procs, msys=None):
     while i < len(queue):
         p = queue[i]
         i += 1
-        if p in seen or p not in procs:
+        if p in seen or p not in procs or p in stop:
             continue
         seen.add(p)
         out.append(p)

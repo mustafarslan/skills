@@ -249,8 +249,8 @@ def stop_jobs(jobs):
         roots = [p for p, created in jobs if p in procs and procs[p]["created"] == created and p not in mine]
         if not roots:
             return []
-        pids = [p for p in winterm.tree(roots, procs, winterm.msys_children(winterm.msys_ps(
-            procs[r]["cmd"] for r in roots))) if p not in mine]
+        pids = winterm.tree(roots, procs, winterm.msys_children(winterm.msys_ps(procs[r]["cmd"] for r in roots)),
+                            stop=mine)
         for p in pids:
             winterm.terminate(p, 1)
         return [procs[p]["cmd"] for p in pids]
@@ -281,9 +281,10 @@ def orphaned(procs, winpid, claude_pid):
 def sweep_jobs(sids, orphans=False, keep=()):
     """Windows: end every Git Bash process the tools of one of `sids` started, wherever it is now, with what it
     started (an editor a test run opened), found by the session id each tool shell carries: a job run in the
-    background with `&` left its session's process tree at once. With `orphans`, also those whose own claude
-    process is gone (left behind by a session that ended without park). `keep`: pids never ended (sessions
-    still running). A few rounds, for a loop's next step. Returns the commands ended."""
+    background with `&` left its session's process tree at once. With `orphans`, also those of any other
+    session (left behind by one that ended without park). Only ever a job whose own claude process is gone: a
+    session still running keeps its jobs, even one `claude agents` didn't list. `keep`: pids neither ended nor
+    gone through (sessions still running). A few rounds, for a loop's next step. Returns the commands ended."""
     if not WINDOWS:
         return []
     ended, ps = [], winterm.msys_ps()
@@ -291,8 +292,8 @@ def sweep_jobs(sids, orphans=False, keep=()):
         procs = winterm.processes()
         mine = {os.getpid()} | inventory.ancestors(winterm.process_table(procs), os.getpid()) | set(keep)
         roots = [w for w, sid, owner in winterm.session_procs(ps) if w in procs and w not in mine
-                 and (sid in sids or (orphans and orphaned(procs, w, owner)))]
-        pids = [p for p in winterm.tree(roots, procs, winterm.msys_children(ps)) if p not in mine] if roots else []
+                 and (sid in sids or orphans) and orphaned(procs, w, owner)]
+        pids = winterm.tree(roots, procs, winterm.msys_children(ps), stop=mine) if roots else []
         if not pids:
             break
         for p in pids:

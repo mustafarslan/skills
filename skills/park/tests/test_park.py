@@ -787,6 +787,28 @@ class WindowsCoordinatorTest(unittest.TestCase):
         running = self.run_park(partial=False)
         self.assertEqual(running, {"one": False, "ghost": False, "other": True})
 
+    def test_a_live_session_keeps_its_jobs_even_unlisted(self):
+        # "parktest-one" is parked, but `claude agents` doesn't list it ("already gone") while it still runs.
+        one = self.spawn()
+        tag = str(700 + os.getpid() % 200)
+        self.orphan_job("parktest-one", one, tag)
+        end = time.time() + 15
+        while time.time() < end and not self.sleeps(tag):
+            time.sleep(0.5)
+        self.assertTrue(self.sleeps(tag), "the job never started")
+        pid = self.con.execute("INSERT INTO parks(at) VALUES(?)", (time.time(),)).lastrowid
+        self.con.execute("INSERT INTO sessions(park_id, sid, name, kind, pid, tty, status_at_park) "
+                         "VALUES(?, 'parktest-one', 'one', 'interactive', ?, '', 'idle')", (pid, one))
+        res = park.coordinate(self.con, pid, live=[{"sessionId": "unrelated", "pid": 1, "status": "idle"}])
+        self.assertEqual(res["parktest-one"], "already gone")
+        time.sleep(1.5)
+        self.assertTrue(park.alive(one))
+        self.assertTrue(self.sleeps(tag), "a running session's job was ended")
+
+    def test_tree_never_goes_through_a_kept_pid(self):
+        p = procs((20, 1, "bash.exe", 20), (21, 20, "claude.exe", 21), (22, 21, "bash.exe", 22), (23, 20, "x.exe", 23))
+        self.assertEqual(winterm.tree([20], p, stop={21}), [20, 23])
+
     def test_a_partial_park_ends_only_its_own_sessions_jobs(self):
         running = self.run_park(partial=True)
         self.assertEqual(running, {"one": False, "ghost": True, "other": True})
