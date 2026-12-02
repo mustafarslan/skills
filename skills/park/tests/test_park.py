@@ -55,6 +55,18 @@ class InventoryTest(unittest.TestCase):
         self.assertEqual(inventory.tool_commands(self.TABLE, 300, me=999),
                          [{"kind": "long", "command": "cd apps/backend && pytest -n 2 tests"}])
 
+    def test_jobs_are_the_tool_wrappers_and_all_under_them(self):
+        t = dict(self.TABLE)
+        t[106] = (100, "node mcp-server.js")                  # the session's own child, not a job
+        t[107] = (104, "sleep 30")
+        t[110] = (100, WRAP.format("./park shutdown"))       # park's own command
+        t[111] = (110, "python3 park.py coordinate")
+        jobs = inventory.job_pids(t, 100, me=111)
+        self.assertEqual(sorted(jobs), [101, 102, 103, 104, 105, 107])
+        self.assertLess(jobs.index(101), jobs.index(102))     # parents before children
+        self.assertLess(jobs.index(102), jobs.index(103))
+        self.assertEqual(inventory.job_pids(t, 900, me=111), [])
+
     def test_own_command_is_never_captured(self):
         t = dict(self.TABLE)
         t[110] = (100, WRAP.format("./park plan"))
@@ -428,6 +440,23 @@ class CoordinatorTest(unittest.TestCase):
         park.coordinate(self.con, pid, live=[])
         self.assertFalse(self.calls.exists() and "to quit" in self.calls.read_text())
 
+    def test_a_stopped_sessions_jobs_are_ended_too(self):
+        wrapper = ": /x/.claude/shell-snapshots/snapshot-zsh-1-a.sh; sleep 61; :"
+        sess = int(subprocess.run(["sh", "-c", f"sh -c \"sh -c '{wrapper}' & sleep 60\" >/dev/null 2>&1 & echo $!"],
+                                  capture_output=True, text=True).stdout)
+        self.procs.append(sess)
+        time.sleep(0.5)
+        jobs = inventory.job_pids(inventory.process_table(), sess)
+        self.assertEqual(len(jobs), 2, jobs)                     # the wrapper and its sleep
+        self.procs += jobs
+        pid = self.con.execute("INSERT INTO parks(at) VALUES(?)", (time.time(),)).lastrowid
+        self.con.execute("INSERT INTO sessions(park_id, sid, name, kind, pid, status_at_park) "
+                         "VALUES(?, 'one', 'one', 'interactive', ?, 'idle')", (pid, sess))
+        res = park.coordinate(self.con, pid, live=[{"sessionId": "one", "pid": sess, "status": "idle"}])
+        self.assertEqual(res["one"], "stopped")
+        time.sleep(0.5)
+        self.assertFalse(any(park.alive(j) for j in jobs))
+
     def test_a_process_that_exits_before_the_signal_does_not_abort(self):
         done = subprocess.run(["sh", "-c", "sh -c 'exit 0' & echo $!; wait"], capture_output=True, text=True)
         dead = int(done.stdout.split()[0])
@@ -530,6 +559,34 @@ class WindowsCaptureTest(unittest.TestCase):
         cmds = inventory.tool_commands(t, 100, me=999)
         self.assertEqual(sorted(c["kind"] for c in cmds), ["monitor", "partial"])
         self.assertIn("PowerShell", next(c["command"] for c in cmds if c["kind"] == "partial"))
+
+
+class WindowsJobsTest(unittest.TestCase):
+    PS = """      PID    PPID    PGID     WINPID   TTY         UID    STIME COMMAND
+  1401455 1401418 1401418      34888  ?         197609 20:35:27 /usr/bin/bash
+  1457794 1401455 1401418      13896  ?         197609 23:15:17 /usr/bin/bash
+I 1458936 1457794 1401418      43372  ?         197609 23:20:31 /usr/bin/bash
+  1458969 1458936 1401418       6192  ?         197609 23:20:32 /c/Program Files/UE/UnrealEditor
+"""
+
+    def test_git_bash_ps_is_read_status_letters_and_all(self):
+        rows = winterm.parse_msys_ps(self.PS)
+        self.assertEqual(rows[1458936], (1457794, 43372))
+        self.assertEqual(len(rows), 4)
+
+    def test_tree_follows_git_bash_links_windows_lost(self):
+        # The session's wrapper (20) runs a script whose Windows parent (a fork) already exited: Windows alone
+        # loses it, Git Bash's own parent links still lead to it and to what it started.
+        p = procs((10, 1, "claude.exe", 10), (20, 10, "bash.exe", 20), (21, 20, "bash.exe", 21),
+                  (34888, 4242, "bash.exe", 30), (13896, 7777, "bash.exe", 40), (6192, 43372, "unrealeditor.exe", 50),
+                  (43372, 9999, "bash.exe", 45), (99, 1, "explorer.exe", 1))
+        msys = {21: [34888], 34888: [13896], 13896: [43372], 43372: [6192]}
+        self.assertEqual(winterm.tree([20], p), [20, 21])
+        self.assertEqual(winterm.tree([20], p, msys), [20, 21, 34888, 13896, 43372, 6192])
+
+    def test_a_reused_parent_pid_is_not_followed(self):
+        p = procs((20, 1, "bash.exe", 50), (21, 20, "python.exe", 40))   # 21 is older than "its parent"
+        self.assertEqual(winterm.tree([20], p), [20])
 
 
 class WindowsTabTest(unittest.TestCase):
@@ -638,6 +695,55 @@ class WindowsCoordinatorTest(unittest.TestCase):
         self.assertIn("not stopped", res["one"])
         self.assertTrue(park.alive(a))
         self.assertEqual(self.closed, [])
+
+    def test_a_git_bash_job_is_ended_with_its_session(self):
+        ps = winterm.msys_ps()
+        if not ps:
+            self.skipTest("Git for Windows not installed")
+        bash = str(Path(ps).parent / "bash.exe")
+        tag = str(400 + os.getpid() % 500)
+        # The tool's wrapper runs a loop that starts its next step (a sleep) over and over, as a test run does. It is
+        # off the session's console, as a background shell is, so the session's Ctrl+C never reaches it.
+        wrapper = (f"source /c/u/.claude/shell-snapshots/snapshot-bash-{tag}-a.sh 2>/dev/null || true && "
+                   f"{{ eval 'while true; do sleep {tag}; done'; }}")
+        si = subprocess.STARTUPINFO()
+        si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        sess = subprocess.Popen([sys.executable, "-c", "import subprocess, sys, time; "
+                                 f"subprocess.Popen([{bash!r}, '-c', {wrapper!r}], creationflags=0x208); time.sleep(60)"],
+                                creationflags=subprocess.CREATE_NEW_CONSOLE, startupinfo=si)
+        self.procs.append(sess)
+        sleeps = lambda: [p for p, i in winterm.processes().items()      # "C:\...\sleep.exe" <tag>
+                          if i["name"] == "sleep.exe" and i["cmd"].rstrip().endswith(f" {tag}")]
+        # Whatever happens, the loop and its sleeps go when the test ends.
+        self.addCleanup(lambda: [winterm.terminate(p) for p, i in winterm.processes().items()
+                                 if f"snapshot-bash-{tag}-a.sh" in i["cmd"]] + [winterm.terminate(p) for p in sleeps()])
+        end = time.time() + 15
+        while time.time() < end and not sleeps():
+            time.sleep(0.5)
+        self.assertTrue(sleeps(), "the job never started")
+        pid = self.con.execute("INSERT INTO parks(at) VALUES(?)", (time.time(),)).lastrowid
+        self.con.execute("INSERT INTO sessions(park_id, sid, name, kind, pid, tty, status_at_park) "
+                         "VALUES(?, 'one', 'one', 'interactive', ?, '', 'idle')", (pid, sess.pid))
+        res = park.coordinate(self.con, pid, live=[{"sessionId": "one", "pid": sess.pid, "status": "idle"}])
+        self.assertEqual(res["one"], "stopped")
+        time.sleep(2)
+        self.assertEqual(sleeps(), [], "the loop kept running after its session was parked")
+        self.assertIsNotNone(self.con.execute("SELECT detail FROM events WHERE kind='park.jobs_ended'").fetchone())
+
+    def test_stop_jobs_can_be_turned_off(self):
+        db.set_config(self.con, "stop_jobs", False)
+        called = []
+        orig = park.collect_jobs
+        park.collect_jobs = lambda pid: called.append(pid) or []
+        a = self.spawn()
+        pid = self.con.execute("INSERT INTO parks(at) VALUES(?)", (time.time(),)).lastrowid
+        self.con.execute("INSERT INTO sessions(park_id, sid, name, kind, pid, tty, status_at_park) "
+                         "VALUES(?, 'one', 'one', 'interactive', ?, '', 'idle')", (pid, a))
+        try:
+            park.coordinate(self.con, pid, live=[{"sessionId": "one", "pid": a, "status": "idle"}])
+        finally:
+            park.collect_jobs = orig
+        self.assertEqual(called, [])
 
     def test_alive_never_sends_a_ctrl_c(self):
         a = self.spawn()

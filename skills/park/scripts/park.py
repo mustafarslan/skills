@@ -217,6 +217,59 @@ def stop_interactive(row, busy_wait):
     return "stopped" if wait_gone(pid, 10) else "still running"
 
 
+def collect_jobs(pid):
+    """What the session's tools are running, read just before it is stopped: [(pid, identity)], parents first.
+    Identity is the start time on Windows, the command line elsewhere, so a pid reused since is never touched.
+    On Windows a Git Bash job outlives its session (closing a session never ends what its shells started), so
+    park ends them itself; the same on the Mac, for a job that ignores its session's end."""
+    try:
+        if WINDOWS:
+            procs = winterm.processes()
+            table = winterm.process_table(procs)
+            roots = inventory.job_pids(table, int(pid))
+            if not roots:
+                return []
+            pids = winterm.tree(roots, procs, winterm.msys_children(winterm.msys_ps(procs[r]["cmd"] for r in roots)))
+            return [(p, procs[p]["created"]) for p in pids]
+        table = inventory.process_table()
+        return [(p, table[p][1]) for p in inventory.job_pids(table, int(pid))]
+    except Exception:       # never let reading the jobs stop the park
+        return []
+
+
+def stop_jobs(jobs):
+    """End the jobs collect_jobs found, and whatever they started since (a loop's next step), parents first.
+    Returns the commands ended."""
+    if not jobs:
+        return []
+    mine = {os.getpid()}
+    if WINDOWS:
+        procs = winterm.processes()
+        mine |= inventory.ancestors(winterm.process_table(procs), os.getpid())
+        roots = [p for p, created in jobs if p in procs and procs[p]["created"] == created and p not in mine]
+        if not roots:
+            return []
+        pids = [p for p in winterm.tree(roots, procs, winterm.msys_children(winterm.msys_ps(
+            procs[r]["cmd"] for r in roots))) if p not in mine]
+        for p in pids:
+            winterm.terminate(p, 1)
+        return [procs[p]["cmd"] for p in pids]
+    table = inventory.process_table()
+    mine |= inventory.ancestors(table, os.getpid())
+    pids = []
+    for p in [p for p, cmd in jobs if p in table and table[p][1] == cmd]:
+        pids += [q for q in [p] + inventory.descendants(table, p) if q not in mine and q not in pids]
+    for p in pids:
+        send(p, signal.SIGTERM)
+    end = time.time() + 3
+    while time.time() < end and any(alive(p) for p in pids):
+        time.sleep(0.2)
+    for p in pids:
+        if alive(p):
+            send(p, signal.SIGKILL)
+    return [table[p][1] for p in pids]
+
+
 def verify(row, live):
     """(row with the session's current status, None) when its pid still belongs to this Claude session,
     else (None, why). A pid saved at plan time may since have exited or been reused by another process:
@@ -246,7 +299,19 @@ def coordinate(con, park_id, self_pid=None, live=None):
         inventory.run([str(PR_PULSE), "stop"], timeout=60)
     con.execute("UPDATE parks SET pr_pulse_was_on=? WHERE id=?", (int(was_on), park_id))
     db.event(con, "park.pr_pulse", {"park": park_id, "was_on": was_on})
-    results = {}
+    results, jobs_ended = {}, {}
+
+    def stopping(sid, pid, stop):
+        """Stop a session, and once it is stopped, end the jobs its tools were running at that moment."""
+        jobs = collect_jobs(pid) if pid and cfg.get("stop_jobs", True) else []
+        how = stop()
+        if jobs and how == "stopped":
+            try:
+                jobs_ended[sid] = stop_jobs(jobs)
+            except Exception as e:
+                jobs_ended[sid] = [f"error: {e}"]
+        return how
+
     if not partial:
         # pr-pulse's own workers are not reopened (pr-pulse requeues their jobs), but a full park still
         # stops the running ones, so nothing keeps working while pr-pulse is off.
@@ -256,8 +321,10 @@ def coordinate(con, park_id, self_pid=None, live=None):
             db.event(con, "park.stopped_pr_pulse_worker", {"sid": w["sid"]})
     for r in [r for r in rows if r["kind"] == "background"]:
         try:
-            ok = inventory.run(["claude", "stop", r["sid"][:8]], timeout=60) is not None
-            results[r["sid"]] = "stopped" if ok else "claude stop failed"
+            cur = live.get(r["sid"]) or {}
+            pid = cur.get("pid") if cur.get("pid") and int(cur["pid"]) == int(r["pid"] or 0) else None
+            results[r["sid"]] = stopping(r["sid"], pid, lambda: "stopped" if inventory.run(
+                ["claude", "stop", r["sid"][:8]], timeout=60) is not None else "claude stop failed")
         except Exception as e:      # one session failing must not leave the rest running
             results[r["sid"]] = f"error: {e}"
     me = park["parked_by"]
@@ -272,13 +339,16 @@ def coordinate(con, park_id, self_pid=None, live=None):
                 continue
             if r["sid"] == me:
                 checked = dict(checked, status_at_park="idle")
-            results[r["sid"]] = stop_interactive(checked, int(cfg.get("busy_wait_s") or 20))
+            results[r["sid"]] = stopping(r["sid"], checked["pid"],
+                                         lambda: stop_interactive(checked, int(cfg.get("busy_wait_s") or 20)))
         except Exception as e:
             results[r["sid"]] = f"error: {e}"
     for sid, how in results.items():
         con.execute("UPDATE sessions SET stopped=? WHERE park_id=? AND sid=?",
                     (int(how in ("stopped", "already gone")), park_id, sid))
     db.event(con, "park.stopped", {"park": park_id, "results": results})
+    if jobs_ended:
+        db.event(con, "park.jobs_ended", {"park": park_id, "jobs": jobs_ended})
     mode = "claude" if partial and cfg.get("quit_terminal", "all") == "all" else cfg.get("quit_terminal", "all")
     failed = [s for s, how in results.items() if how not in ("stopped", "already gone")]
     done = {s for s, how in results.items() if how in ("stopped", "already gone")}

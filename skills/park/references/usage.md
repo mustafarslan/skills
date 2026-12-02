@@ -42,7 +42,10 @@ session you never brought back is kept until you do, so its saved work isn't los
 
 **Doesn't come back:**
 - A running process can't be frozen and continued later. A turn that was half done, a test run or a
-  build is cut off. `/park` warns you about these first, so you can wait for them.
+  build is cut off. `/park` warns you about these first, so you can wait for them. Once a session is
+  stopped, everything its tools were still running is ended with it, including what those started
+  (an editor or a game a test run opens), so nothing carries on by itself while you're away. To
+  leave them running instead: `park config stop_jobs false`.
 - A restarted watcher begins fresh. It doesn't remember what it had already seen.
 
 **Keeps running anyway:**

@@ -13,7 +13,9 @@ Be friendly, positive, concise and brief, with no chitchat.
 **What "as they were" means**, said once when it matters: each conversation comes back whole (same
 session, same history, same folder). Work running *inside* a session (watchers, background shells,
 subagents, crons) ends when it stops; park writes it down and starts it again on resume, from the
-beginning. A turn mid-way, a long build or a test run is cut off. pr-pulse's background service and
+beginning. A turn mid-way, a long build or a test run is cut off: once a session is stopped, park ends
+everything its tools were still running too (on Windows a Git Bash job, and whatever it starts, such as a
+game editor a test run opens, would otherwise outlive its session). pr-pulse's background service and
 other launchd agents keep running.
 
 **On Windows** (Windows Terminal, Git Bash for the Bash tool): "quit Terminal" below means closing the parked
@@ -84,7 +86,8 @@ the PowerShell tool runs can't be read from outside, so they are listed as not r
 
 - `P list`: parks kept (30 days by default). `P show --park <id>`: everything stored about one park.
 - `P config`: settings; `P config retention_days 14`, `P config quit_terminal claude` (close only
-  Claude's windows) or `none`, `P config busy_wait_s 30`.
+  Claude's windows) or `none`, `P config busy_wait_s 30`, `P config stop_jobs false` (leave what a
+  parked session's tools still run going).
 
 ## Rules
 

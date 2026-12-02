@@ -84,7 +84,7 @@ after 30 days by default.
 - `sessions(park_id, sid, name, kind, cwd, repo_root, branch, head, dirty, patch_path, status_at_park,
   was_busy, skipped_reason, resume_prompt, rearm JSON, crons JSON, last_message, note, resumed_at)`
 - `events(ts, kind, detail)`
-- `config`: `retention_days` 30, `quit_terminal` "all", `notes` false, `busy_wait_s` 20.
+- `config`: `retention_days` 30, `quit_terminal` "all", `notes` false, `busy_wait_s` 20, `stop_jobs` true.
 - Patches go to `~/.claude/park/patches/<park>/<sid>.patch`, and untracked files are listed by path.
 - **gc** runs at every command: it deletes parks older than `retention_days`, with their rows and
   patch folders.
@@ -119,7 +119,15 @@ after 30 days by default.
    2. runs `claude stop <id>` for each background session;
    3. for each interactive session: SIGINT if busy, then waits until its transcript has been
       unchanged for 2 s (at most `busy_wait_s`), then SIGTERM, then waits for the pid to exit.
-      The `/park` session itself goes last;
+      The `/park` session itself goes last. Just before each session (background ones too) is
+      stopped, the processes its Bash, Monitor and PowerShell tools run are read: each tool wrapper
+      under the session and everything under it. Once it is stopped, those are ended, parents first,
+      with whatever they started since (SIGTERM, then SIGKILL after 3 s; on Windows TerminateProcess).
+      A pid that is now another process (another start time on Windows, another command line on the
+      Mac) is left alone, as are the coordinator and its parents. On Windows Git Bash's own `ps -el`
+      supplies the parent links Windows loses across a Git Bash fork and exec: without them a test
+      run that outlived its session, and the editor it opened, would not be found. `stop_jobs false`
+      turns this off;
    4. quits Terminal: `tell application "Terminal" to quit`. Terminal's own "running processes"
       dialog stays;
    5. records the outcome per session in `events`, and sends one macOS notification:

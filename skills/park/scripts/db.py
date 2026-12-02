@@ -11,6 +11,7 @@ DEFAULTS = {
     "quit_terminal": "all",    # "all": quit Terminal.app after parking | "none": leave it open
     "busy_wait_s": 20,         # how long a busy session gets to settle before it is stopped
     "notes": False,            # ask idle sessions for a "next action" note before parking
+    "stop_jobs": True,         # end what a parked session's tools still run (test runs, loops) once it stops
 }
 
 SCHEMA = (
