@@ -588,6 +588,13 @@ I 1458936 1457794 1401418      43372  ?         197609 23:20:31 /usr/bin/bash
         p = procs((20, 1, "bash.exe", 50), (21, 20, "python.exe", 40))   # 21 is older than "its parent"
         self.assertEqual(winterm.tree([20], p), [20])
 
+    def test_left_behind_only_when_its_claude_is_gone(self):
+        p = procs((10, 1, "claude.exe", 10), (20, 9, "bash.exe", 20), (30, 1, "notclaude.exe", 40))
+        self.assertFalse(park.orphaned(p, 20, 10))      # its claude still runs
+        self.assertTrue(park.orphaned(p, 20, 11))       # gone
+        self.assertTrue(park.orphaned(p, 20, 30))       # the pid is someone else's now (started after the job)
+        self.assertFalse(park.orphaned(p, 20, 0))       # no CLAUDE_PID: never taken for left behind
+
 
 class WindowsTabTest(unittest.TestCase):
     #          pid  ppid  name                  created
@@ -660,8 +667,12 @@ class WindowsCoordinatorTest(unittest.TestCase):
         park.pr_pulse_is_on = lambda: False
         inventory.run = lambda args, **kw: self.calls.append(args) or "[]"
         park.terminal.close_windows = lambda hosts: self.closed.extend(hosts) or len(hosts)
+        # The sweep only ever sees this test's own jobs, never a real session's.
+        self.orig_scan = winterm.session_procs
+        winterm.session_procs = lambda ps=None: [r for r in self.orig_scan(ps) if r[1].startswith("parktest-")]
 
     def tearDown(self):
+        winterm.session_procs = self.orig_scan
         park.pr_pulse_is_on, inventory.run, park.terminal.close_windows = self.orig
         for p in self.procs:
             p.kill()
@@ -729,6 +740,56 @@ class WindowsCoordinatorTest(unittest.TestCase):
         time.sleep(2)
         self.assertEqual(sleeps(), [], "the loop kept running after its session was parked")
         self.assertIsNotNone(self.con.execute("SELECT detail FROM events WHERE kind='park.jobs_ended'").fetchone())
+
+    def orphan_job(self, sid, claude_pid, tag):
+        """A loop run in the background with `&` by a tool shell of session `sid`: its shell exits at once, so
+        it is out of every session's process tree from the start, as `tools/test.sh --batch` was."""
+        ps = winterm.msys_ps()
+        if not ps:
+            self.skipTest("Git for Windows not installed")
+        env = {k: v for k, v in os.environ.items() if not k.upper().startswith("CLAUDE")}
+        env.update(CLAUDE_CODE_SESSION_ID=sid, CLAUDE_PID=str(claude_pid))
+        subprocess.run([str(Path(ps).parent / "bash.exe"), "--noprofile", "--norc", "-c",
+                        f"(while true; do sleep {tag}; done) >/dev/null 2>&1 & exit 0"], env=env, timeout=30,
+                       creationflags=0x208)
+        self.addCleanup(lambda: [winterm.terminate(w) for w, s, _ in self.orig_scan(ps) if s == sid]
+                        + [winterm.terminate(p) for p in self.sleeps(tag)])
+
+    @staticmethod
+    def sleeps(tag):
+        return [p for p, i in winterm.processes().items()
+                if i["name"] == "sleep.exe" and i["cmd"].rstrip().endswith(f" {tag}")]
+
+    def run_park(self, partial):
+        one, other = self.spawn(), self.spawn()           # the parked session, and one park leaves alone
+        base = 300 + os.getpid() % 300
+        tags = {"one": str(base), "ghost": str(base + 1), "other": str(base + 2)}
+        self.orphan_job("parktest-one", one, tags["one"])
+        dead = self.spawn()
+        self.procs[-1].kill()
+        self.procs[-1].wait()
+        self.orphan_job("parktest-ghost", dead, tags["ghost"])      # its session ended without park
+        self.orphan_job("parktest-other", other, tags["other"])     # its session still runs, not parked
+        end = time.time() + 15
+        while time.time() < end and not all(self.sleeps(t) for t in tags.values()):
+            time.sleep(0.5)
+        self.assertTrue(all(self.sleeps(t) for t in tags.values()), "the jobs never started")
+        pid = self.con.execute("INSERT INTO parks(at, partial) VALUES(?, ?)", (time.time(), int(partial))).lastrowid
+        self.con.execute("INSERT INTO sessions(park_id, sid, name, kind, pid, tty, status_at_park) "
+                         "VALUES(?, 'parktest-one', 'one', 'interactive', ?, '', 'idle')", (pid, one))
+        res = park.coordinate(self.con, pid, live=[{"sessionId": "parktest-one", "pid": one, "status": "idle"},
+                                                     {"sessionId": "parktest-other", "pid": other, "status": "idle"}])
+        self.assertEqual(res["parktest-one"], "stopped")
+        time.sleep(1.5)
+        return {k: bool(self.sleeps(t)) for k, t in tags.items()}
+
+    def test_a_job_that_left_its_sessions_tree_is_ended_too(self):
+        running = self.run_park(partial=False)
+        self.assertEqual(running, {"one": False, "ghost": False, "other": True})
+
+    def test_a_partial_park_ends_only_its_own_sessions_jobs(self):
+        running = self.run_park(partial=True)
+        self.assertEqual(running, {"one": False, "ghost": True, "other": True})
 
     def test_stop_jobs_can_be_turned_off(self):
         db.set_config(self.con, "stop_jobs", False)

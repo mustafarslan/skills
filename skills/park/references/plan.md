@@ -126,8 +126,13 @@ after 30 days by default.
       A pid that is now another process (another start time on Windows, another command line on the
       Mac) is left alone, as are the coordinator and its parents. On Windows Git Bash's own `ps -el`
       supplies the parent links Windows loses across a Git Bash fork and exec: without them a test
-      run that outlived its session, and the editor it opened, would not be found. `stop_jobs false`
-      turns this off;
+      run that outlived its session, and the editor it opened, would not be found. Then, on Windows,
+      a sweep by session id: every Git Bash process carries the `CLAUDE_CODE_SESSION_ID` and
+      `CLAUDE_PID` of the session whose tool started it (read from Git Bash's `/proc/<pid>/environ`).
+      It ends, with all they started, the jobs of every parked session that stopped, even one run in
+      the background with `&` that left the session's tree at once, and, on a full park only, the
+      jobs whose own claude process is gone (left behind by a session that ended without park).
+      Never those of a session still running. `stop_jobs false` turns all of this off;
    4. quits Terminal: `tell application "Terminal" to quit`. Terminal's own "running processes"
       dialog stays;
    5. records the outcome per session in `events`, and sends one macOS notification:

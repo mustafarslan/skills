@@ -270,6 +270,38 @@ def stop_jobs(jobs):
     return [table[p][1] for p in pids]
 
 
+def orphaned(procs, winpid, claude_pid):
+    """Whether the claude process a job was started under is gone (a pid since reused started after the job)."""
+    if not claude_pid:
+        return False                      # no CLAUDE_PID: unknown, so never taken for left behind
+    owner = procs.get(claude_pid)
+    return not owner or owner["created"] > procs[winpid]["created"]
+
+
+def sweep_jobs(sids, orphans=False, keep=()):
+    """Windows: end every Git Bash process the tools of one of `sids` started, wherever it is now, with what it
+    started (an editor a test run opened), found by the session id each tool shell carries: a job run in the
+    background with `&` left its session's process tree at once. With `orphans`, also those whose own claude
+    process is gone (left behind by a session that ended without park). `keep`: pids never ended (sessions
+    still running). A few rounds, for a loop's next step. Returns the commands ended."""
+    if not WINDOWS:
+        return []
+    ended, ps = [], winterm.msys_ps()
+    for _ in range(3):
+        procs = winterm.processes()
+        mine = {os.getpid()} | inventory.ancestors(winterm.process_table(procs), os.getpid()) | set(keep)
+        roots = [w for w, sid, owner in winterm.session_procs(ps) if w in procs and w not in mine
+                 and (sid in sids or (orphans and orphaned(procs, w, owner)))]
+        pids = [p for p in winterm.tree(roots, procs, winterm.msys_children(ps)) if p not in mine] if roots else []
+        if not pids:
+            break
+        for p in pids:
+            winterm.terminate(p, 1)
+        ended += [procs[p]["cmd"] for p in pids]
+        time.sleep(0.5)
+    return ended
+
+
 def verify(row, live):
     """(row with the session's current status, None) when its pid still belongs to this Claude session,
     else (None, why). A pid saved at plan time may since have exited or been reused by another process:
@@ -347,6 +379,18 @@ def coordinate(con, park_id, self_pid=None, live=None):
         con.execute("UPDATE sessions SET stopped=? WHERE park_id=? AND sid=?",
                     (int(how in ("stopped", "already gone")), park_id, sid))
     db.event(con, "park.stopped", {"park": park_id, "results": results})
+    if WINDOWS and cfg.get("stop_jobs", True):
+        # Also the jobs that already left their session's tree: those of every parked session that stopped and,
+        # on a full park, those whose claude process is gone (left behind by a session that ended without park).
+        # Never those of a session still running: one not parked, one that didn't stop, one park can't list.
+        stopped = {sid for sid, how in results.items() if how in ("stopped", "already gone")}
+        keep = {int(s["pid"]) for sid, s in live.items() if s.get("pid") and sid not in stopped}
+        try:
+            swept = sweep_jobs(stopped, orphans=not partial, keep=keep)
+        except Exception as e:
+            swept = [f"error: {e}"]
+        if swept:
+            jobs_ended["swept"] = swept
     if jobs_ended:
         db.event(con, "park.jobs_ended", {"park": park_id, "jobs": jobs_ended})
     mode = "claude" if partial and cfg.get("quit_terminal", "all") == "all" else cfg.get("quit_terminal", "all")
